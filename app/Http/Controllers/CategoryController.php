@@ -21,10 +21,16 @@ class CategoryController extends Controller
     public function index()
     {
         $categories = Cache::remember(Category::CACHE_KEY, self::CACHE_TTL, function () {
-            return Category::orderBy('name')->get();
+            return Category::query()
+                ->orderBy('name')
+                ->get(['id', 'name'])
+                ->toArray();
         });
 
-        return $this->resourceResponse(CategoryResource::collection($categories), 'Categories retrieved successfully');
+        return $this->resourceResponse(
+            CategoryResource::collection($categories),
+            'Categories retrieved successfully'
+        );
     }
 
     public function store(StoreCategoryRequest $request)
