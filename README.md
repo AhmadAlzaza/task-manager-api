@@ -8,8 +8,10 @@ The project focuses on clean backend architecture, consistent API contracts, aut
 
 - **Laravel 13**
 - **PHP 8.3**
-- **MySQL 8.0**
-- **SQLite** for automated tests and default local development
+- **MySQL 8.0** for the production Docker environment
+- **SQLite** for PHPUnit tests and default local development
+- **Redis 7** for production application caching
+- **Predis** as the Redis client
 - **Laravel Sanctum**
 - **Laravel Policies**
 - **PHPUnit**
@@ -40,6 +42,7 @@ The project focuses on clean backend architecture, consistent API contracts, aut
 - Production-oriented Docker deployment
 - Dedicated queue worker
 - Dedicated database migration service
+- Redis-backed production caching
 - Container health checks
 - Nginx security hardening
 
@@ -49,21 +52,27 @@ The application follows a layered Laravel architecture with clear separation of 
 
 ```text
 HTTP Request
-     │
-     ▼
+     |
+     v
 Controllers
-     │
+     |
      ├── Form Requests
-     │
      ├── Policies
-     │
      └── Actions / Queries
-              │
-              ▼
+              |
+              v
             Models
-              │
-              ▼
-           Database
+              |
+              v
+            MySQL
+
+Controllers / Observers
+          |
+          v
+      Cache Facade
+          |
+          v
+         Redis
 ```
 
 ### Main Responsibilities
@@ -85,34 +94,20 @@ This project intentionally favors simple, maintainable solutions over premature 
 
 ### Design Decisions
 
-- **Policy-based authorization**
-  Authorization is implemented through Laravel Policies rather than custom permission gates. This keeps authorization rules close to the models they protect and provides a consistent approach across resources.
-
-- **Observer-based cache invalidation**
-  Category cache invalidation is handled by an Eloquent Observer instead of individual controllers. This keeps cache consistency independent from the HTTP layer and ensures the same behavior when categories are modified from other application contexts.
-
-- **Query Object for task listing**
-  Task filtering, searching, sorting, and pagination are encapsulated in `TaskQuery`. This keeps controllers focused on HTTP concerns and makes the query logic easier to test and evolve.
-
-- **Database transactions for multi-step operations**
-  Operations that modify multiple related records are wrapped in transactions so partial failures do not leave inconsistent data.
-
-- **Stateless bearer-token authentication**
-  The API uses Laravel Sanctum personal access tokens. The current logout behavior revokes only the token used by the current request, allowing other active sessions or devices to remain authenticated.
+- **Policy-based authorization**: Authorization is implemented through Laravel Policies rather than custom permission gates. This keeps authorization rules close to the models they protect and provides a consistent approach across resources.
+- **Observer-based cache invalidation**: Category cache invalidation is handled by an Eloquent Observer instead of individual controllers. This keeps cache consistency independent from the HTTP layer and ensures the same behavior when categories are modified from other application contexts.
+- **Redis for production caching**: The production Docker environment uses Redis as the default Laravel cache store. The queue driver remains database-backed; Redis is not used as the primary application database or queue backend.
+- **Query Object for task listing**: Task filtering, searching, sorting, and pagination are encapsulated in `TaskQuery`. This keeps controllers focused on HTTP concerns and makes the query logic easier to test and evolve.
+- **Database transactions for multi-step operations**: Operations that modify multiple related records are wrapped in transactions so partial failures do not leave data inconsistent.
+- **Stateless bearer-token authentication**: The API uses Laravel Sanctum personal access tokens. The current logout behavior revokes only the token used by the current request, allowing other active sessions or devices to remain authenticated.
 
 ### Known Limitations
 
-- **Search uses SQL `LIKE`**
-  Task search currently performs substring matching against the title and description using `LIKE '%term%'`. This is intentionally simple and appropriate for the current project scope, but it is not a full-text search solution and may become less efficient as the dataset grows.
-
-- **Token lifecycle is intentionally simple**
-  Issued Sanctum tokens expire after 24 hours. The application does not currently enforce a maximum number of active tokens per user or provide device/session management. A future production system could add token rotation, explicit session management, or per-user token limits depending on requirements.
-
-- **SQLite for tests and MySQL in production**
-  Automated tests use SQLite for speed and isolation, while the production environment uses MySQL 8.0. This keeps the test suite lightweight, but database-specific behavior should still be verified against MySQL before major production changes.
-
-- **Single application instance**
-  The current Docker deployment is designed as a production-oriented single-host setup rather than a horizontally scaled architecture. Running multiple application instances would require additional infrastructure and considerations such as shared cache, centralized logs, and load balancing.
+- **Search uses SQL `LIKE`**: Task search currently performs substring matching against the title and description using `LIKE '%term%'`. This is intentionally simple and appropriate for the current project scope, but it is not a full-text search solution and may become less efficient as the dataset grows.
+- **Token lifecycle is intentionally simple**: Issued Sanctum tokens expire after 24 hours. The application does not currently enforce a maximum number of active tokens per user or provide device/session management. A future production system could add token rotation, explicit session management, or per-user token limits depending on requirements.
+- **SQLite for automated tests, MySQL in production**: The PHPUnit suite uses SQLite for speed and isolation. The Docker production smoke-test stage starts the production stack with MySQL 8.0 and Redis. This provides production-service smoke coverage, but it does not mean the full PHPUnit suite currently runs against MySQL.
+- **Single application instance**: The current Docker deployment is designed as a production-oriented single-host setup rather than a horizontally scaled architecture. Running multiple application instances would require additional infrastructure and considerations such as shared cache, centralized logs, and load balancing.
+- **Redis cache is disposable**: Redis is used as a cache store. Cache data can be regenerated by the application and is not the source of truth for application records.
 
 ## API
 
@@ -150,13 +145,7 @@ Authorization: Bearer <token>
 | PUT    | `/api/v1/tasks/{id}` | Update a task                       |
 | DELETE | `/api/v1/tasks/{id}` | Delete a task                       |
 
-Task listing supports:
-
-- Status filtering
-- Category filtering
-- Title and description search
-- Sorting
-- Pagination
+Task listing supports status filtering, category filtering, title and description search, sorting, and pagination.
 
 Example:
 
@@ -230,6 +219,7 @@ Common HTTP responses:
 | `401`  | Unauthenticated       |
 | `403`  | Unauthorized          |
 | `404`  | Resource not found    |
+| `405`  | Method not allowed    |
 | `422`  | Validation error      |
 | `429`  | Too many requests     |
 | `500`  | Internal server error |
@@ -238,19 +228,11 @@ When debug mode is disabled, internal exception details are not exposed to API c
 
 ## Authentication & Authorization
 
-Authentication is implemented using Laravel Sanctum personal access tokens.
-
-Authorization is enforced through Laravel Policies.
+Authentication is implemented using Laravel Sanctum personal access tokens. Authorization is enforced through Laravel Policies.
 
 ### Task Ownership
 
-Users can only view, update, and delete their own tasks.
-
-Attempting to access another user's task returns:
-
-```http
-403 Forbidden
-```
+Users can only view, update, and delete their own tasks. Attempting to access another user's task returns `403 Forbidden`.
 
 ### Category Management
 
@@ -258,10 +240,7 @@ Category creation, update, and deletion are restricted to users with the `admin`
 
 ## Database Design
 
-The application uses:
-
-- MySQL 8.0 for the production Docker environment
-- SQLite for automated tests and default local development
+The application uses MySQL 8.0 for the production Docker environment and SQLite for automated tests and default local development.
 
 The database includes:
 
@@ -277,9 +256,7 @@ cache
 sessions
 ```
 
-Tasks are owned by users and can be associated with multiple categories.
-
-Foreign keys and cascade rules are used to maintain referential integrity.
+Tasks are owned by users and can be associated with multiple categories. Foreign keys and cascade rules are used to maintain referential integrity.
 
 ## Database Performance
 
@@ -301,28 +278,11 @@ The task listing query uses the composite user/date index for the default orderi
 
 ## Transactions
 
-Multi-step task operations are handled inside database transactions.
-
-For example, task creation and category attachment are performed atomically so a failure while attaching categories does not leave a partially created task.
+Multi-step task operations are handled inside database transactions. For example, task creation and category attachment are performed atomically so a failure while attaching categories does not leave a partially created task.
 
 ## Queue Processing
 
-The application uses Laravel's database queue driver.
-
-User registration triggers:
-
-```text
-UserRegistered
-      │
-      ▼
-SendWelcomeEmailListener
-      │
-      ▼
-SendWelcomeEmailJob
-      │
-      ▼
-WelcomeEmail
-```
+The application uses Laravel's database queue driver. User registration triggers an event/listener/job workflow that sends a welcome email.
 
 The production environment runs the queue worker as a dedicated Docker service.
 
@@ -333,12 +293,23 @@ tries:   3
 backoff: 10s, 30s, 60s
 ```
 
+Redis is used for application caching; queue processing remains database-backed.
+
+## Caching
+
+The production Docker environment uses Redis 7 as Laravel's default cache store, with Predis as the Redis client.
+
+Category cache invalidation is handled by `CategoryObserver`. Cached category data is stored as arrays rather than serialized Eloquent model collections, and the cache configuration keeps `serializable_classes` disabled.
+
+The local development environment and PHPUnit configuration may use a different cache store. In particular, PHPUnit currently uses the array cache driver.
+
 ## Rate Limiting
 
 Named rate limiters are configured for authentication and API endpoints.
 
 ```text
-auth-login      5 requests/minute per IP
+auth-login      10 requests/minute per IP
+                5 requests/minute per IP/email pair
 auth-register   5 requests/minute per IP
 api             60 requests/minute per authenticated user
                 or IP for unauthenticated traffic
@@ -348,9 +319,7 @@ Rate-limit failures use the same API error contract.
 
 ## CORS
 
-The API uses an explicit allow-list for CORS origins.
-
-Configuration is controlled through:
+The API uses an explicit allow-list for CORS origins. Configuration is controlled through:
 
 ```text
 CORS_ALLOWED_ORIGINS
@@ -385,12 +354,7 @@ The test suite covers:
 - Mass-assignment protection
 - Category cache behavior
 
-The current suite contains:
-
-```text
-78 tests
-231 assertions
-```
+The PHPUnit suite currently uses SQLite and the array cache driver. The Docker production smoke tests separately start the production Compose stack with MySQL and Redis and verify service health, authentication, and repeated category requests.
 
 ## Code Quality
 
@@ -412,15 +376,11 @@ Validate Composer configuration:
 composer validate --no-check-publish
 ```
 
-The GitHub Actions CI pipeline runs:
-
-```text
-Laravel Pint
-Larastan / PHPStan
-PHPUnit
-```
+The GitHub Actions CI pipeline runs Laravel Pint, Larastan / PHPStan, PHPUnit, production Docker image builds, and production smoke tests. The PHPUnit test job uses SQLite; the Docker smoke-test stack uses MySQL 8.0 and Redis 7.
 
 The `main` branch requires the `ci` status check before merging pull requests.
+
+No minimum code-coverage threshold is currently enforced by the workflow.
 
 ## API Documentation
 
@@ -450,21 +410,13 @@ Generated documentation is available under:
 
 ```bash
 git clone https://github.com/AhmadAlzaza/task-manager-api.git
-
 cd task-manager-api
-
 composer install
-
 cp .env.example .env
-
 php artisan key:generate
-
 touch database/database.sqlite
-
 php artisan migrate
-
 php artisan db:seed
-
 php artisan serve
 ```
 
@@ -474,7 +426,7 @@ The API will be available at:
 http://127.0.0.1:8000
 ```
 
-The default `.env.example` configuration uses SQLite for local development.
+The default `.env.example` configuration uses SQLite for local development and does not require a local Redis service.
 
 ### Admin Seeder
 
@@ -502,17 +454,15 @@ The repository includes a production-oriented Docker Compose setup with:
 Nginx
 PHP-FPM
 MySQL 8.0
+Redis 7 cache
 Laravel queue worker
 Dedicated migration service
-Persistent database storage
-Application health checks
-Web health checks
+Persistent MySQL storage
+Application and service health checks
 Production logging
 ```
 
-For the complete production deployment procedure, environment configuration, verification steps, queue operations, logging, and troubleshooting:
-
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+For the complete production deployment procedure, environment configuration, verification steps, queue operations, logging, and troubleshooting, see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## Repository Structure
 
@@ -562,17 +512,7 @@ The main task listing query logic is encapsulated in:
 app/Queries/TaskQuery.php
 ```
 
-The production application image is built from:
-
-```text
-Dockerfile
-```
-
-The Nginx image is defined by:
-
-```text
-docker/nginx/Dockerfile.production
-```
+The production application image is built from `Dockerfile`. The Nginx image is defined by `docker/nginx/Dockerfile.production`.
 
 ## Project Status
 
@@ -588,8 +528,8 @@ Validation
 Database design
 Query optimization
 Transactions
-Cache management
-Queue processing
+Redis-backed caching in production
+Database-backed queue processing
 Rate limiting
 CORS
 Error handling
