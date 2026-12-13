@@ -145,15 +145,18 @@ jobs:
 
       - name: Run Docker Smoke Tests
         run: |
+          # Health check
           curl --fail --silent --show-error \
             http://localhost:8000/up
 
+          # API documentation
           curl --fail --silent --show-error \
             http://localhost:8000/docs/
 
           curl --fail --silent --show-error \
             http://localhost:8000/docs/openapi.yaml
 
+          # Verify API 404 response
           response_code="$(curl -s -o /tmp/not-found.json -w '%{http_code}' \
             http://localhost:8000/api/v1/not-existing)"
 
@@ -161,6 +164,36 @@ jobs:
 
           jq -e '.success == false' /tmp/not-found.json
           jq -e '.message == "Resource not found"' /tmp/not-found.json
+
+          # Create the admin account
+          docker compose \
+            --env-file .env.production \
+            -f docker-compose.production.yml \
+            -p task-manager-ci \
+            exec -T app php artisan db:seed --class=AdminSeeder --force
+
+          # Authenticate and retrieve an API token
+          login_response="$(curl --fail --silent --show-error \
+            -X POST \
+            http://localhost:8000/api/v1/login \
+            -H "Content-Type: application/json" \
+            -d '{"email":"admin@example.com","password":"admin-password"}')"
+
+          token="$(printf '%s' "$login_response" | jq -er '.data.token')"
+
+          # Request categories twice to verify database cache retrieval
+          for attempt in 1 2; do
+            response_code="$(curl -s -o /tmp/categories.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              http://localhost:8000/api/v1/categories)"
+
+            test "$response_code" = "200"
+
+            jq -e '.success == true' /tmp/categories.json
+            jq -e '(.data | type) == "array"' /tmp/categories.json
+
+            echo "Categories request ${attempt} passed."
+          done
 
       - name: Show Docker Logs on Failure
         if: failure()
