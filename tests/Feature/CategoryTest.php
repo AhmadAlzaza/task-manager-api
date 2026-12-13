@@ -166,4 +166,29 @@ class CategoryTest extends TestCase
 
         $this->assertFalse(Cache::has(Category::CACHE_KEY));
     }
+
+    public function test_user_can_get_categories_repeatedly_with_database_cache(): void
+    {
+        config(['cache.default' => 'database']);
+
+        Cache::forget(Category::CACHE_KEY);
+
+        $user = User::factory()->create();
+
+        Category::factory()->count(3)->create();
+
+        $this->actingAs($user, 'sanctum');
+
+        $this->getJson('/api/v1/categories')
+            ->assertOk()
+            ->assertJsonCount(3, 'data');
+
+        $this->assertIsArray(
+            Cache::store('database')->get(Category::CACHE_KEY)
+        );
+
+        $this->getJson('/api/v1/categories')
+            ->assertOk()
+            ->assertJsonCount(3, 'data');
+    }
 }
