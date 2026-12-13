@@ -10,6 +10,20 @@ jobs:
   ci:
     runs-on: ubuntu-latest
 
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: task_manager_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -34,7 +48,7 @@ jobs:
           mkdir -p database
           touch database/database.sqlite
 
-      - name: Run Database Migrations
+      - name: Run Database Migrations (SQLite)
         env:
           DB_CONNECTION: sqlite
           DB_DATABASE: database/database.sqlite
@@ -52,10 +66,32 @@ jobs:
       - name: Static Analysis (Larastan)
         run: ./vendor/bin/phpstan analyse --error-format=github
 
-      - name: Run Tests (PHPUnit/Pest)
+      - name: Run Tests (PHPUnit/Pest - SQLite)
         env:
           DB_CONNECTION: sqlite
           DB_DATABASE: database/database.sqlite
+        run: php artisan test
+
+      - name: Run Database Migrations (MySQL)
+        env:
+          DB_CONNECTION: mysql
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_DATABASE: task_manager_test
+          DB_USERNAME: root
+          DB_PASSWORD: root
+          CACHE_STORE: array
+        run: php artisan migrate --force
+
+      - name: Run Tests (PHPUnit/Pest - MySQL)
+        env:
+          DB_CONNECTION: mysql
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_DATABASE: task_manager_test
+          DB_USERNAME: root
+          DB_PASSWORD: root
+          CACHE_STORE: array
         run: php artisan test
 
       - name: Prepare Docker Test Environment
@@ -198,7 +234,7 @@ jobs:
 
           token="$(printf '%s' "$login_response" | jq -er '.data.token')"
 
-                    # Request categories twice to verify Redis cache retrieval
+          # Request categories twice to verify Redis cache retrieval
           for attempt in 1 2; do
             response_code="$(curl -s -o /tmp/categories.json -w '%{http_code}' \
               -H "Authorization: Bearer ${token}" \
