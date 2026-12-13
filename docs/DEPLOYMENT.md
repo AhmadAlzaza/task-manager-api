@@ -5,45 +5,49 @@ This document describes the production deployment workflow for Task Manager API 
 The production stack separates the application into dedicated services:
 
 ```text
-                    HTTP
-                     │
-                     ▼
-              ┌─────────────┐
-              │    Nginx    │
-              │     web     │
-              └──────┬──────┘
-                     │ FastCGI
-                     ▼
-              ┌─────────────┐
-              │   PHP-FPM   │
-              │    app      │
-              └──────┬──────┘
-                     │
-              ┌──────┴──────┐
-              ▼             ▼
-        ┌───────────┐  ┌──────────────┐
-        │  MySQL 8  │  │ Queue Worker │
-        │    db     │  │    worker    │
-        └───────────┘  └──────────────┘
-              ▲
-              │
-        ┌──────────────┐
-        │  Migration   │
-        │   Service    │
-        └──────────────┘
+                         HTTP
+                          │
+                          ▼
+                    ┌──────────┐
+                    │  Nginx   │
+                    │   web    │
+                    └────┬─────┘
+                         │ FastCGI
+                         ▼
+                    ┌──────────┐
+                    │ Laravel  │
+                    │   app    │
+                    └──┬────┬──┘
+                       │    │
+             ┌─────────┘    └─────────┐
+             ▼                       ▼
+        ┌─────────┐              ┌─────────┐
+        │  MySQL  │              │  Redis  │
+        │   db    │              │  cache  │
+        └────▲────┘              └────▲────┘
+             │                        │
+       ┌─────┴─────┐             ┌────┴─────┐
+       │ Migration │             │  Queue  │
+       │  Service  │             │  Worker │
+       └───────────┘             └────┬────┘
+                                      │
+                                      └── Database queue in MySQL
 ```
+
+The queue worker reads jobs from the database queue in MySQL. Redis is used for application caching, not as the queue backend or primary data store.
 
 ## Production Services
 
 The production Compose file defines:
 
-| Service   | Purpose                     | Exposure        |
-| --------- | --------------------------- | --------------- |
-| `web`     | Nginx web server            | `8000:80`       |
-| `app`     | Laravel PHP-FPM application | Internal only   |
-| `worker`  | Laravel queue worker        | Internal only   |
-| `db`      | MySQL database              | Internal only   |
-| `migrate` | Database migration service  | No exposed port |
+| Service   | Purpose                       | Exposure        |
+| --------- | ----------------------------- | --------------- |
+| `web`     | Nginx web server              | `8000:80`       |
+| `app`     | Laravel PHP-FPM application   | Internal only   |
+| `worker`  | Laravel database queue worker | Internal only   |
+| `db`      | MySQL 8.0 database            | Internal only   |
+| `redis`   | Redis cache store             | Internal only   |
+| `migrate` | Database migration service    | No exposed port |
 
 MySQL is reachable internally as:
 
@@ -51,7 +55,15 @@ MySQL is reachable internally as:
 db:3306
 ```
 
-The database port is not published to the host.
+Redis is reachable internally as:
+
+```text
+redis:6379
+```
+
+Neither the MySQL nor Redis port is published to the host.
+
+Redis is used for application caching. Queue processing continues to use the database queue driver.
 
 ## Prerequisites
 
@@ -66,9 +78,7 @@ Create the production environment file:
 .env.production
 ```
 
-The file must never be committed to Git.
-
-The repository already excludes it through `.gitignore`.
+The file must never be committed to Git. The repository excludes it through `.gitignore`.
 
 ## Production Environment
 
@@ -87,8 +97,15 @@ DB_PORT=3306
 DB_DATABASE=
 DB_USERNAME=
 DB_PASSWORD=
-
 MYSQL_ROOT_PASSWORD=
+
+CACHE_STORE=redis
+REDIS_CLIENT=predis
+REDIS_HOST=redis
+REDIS_PASSWORD=null
+REDIS_PORT=6379
+REDIS_DB=0
+REDIS_CACHE_DB=1
 
 QUEUE_CONNECTION=database
 
@@ -97,9 +114,34 @@ ADMIN_EMAIL=
 ADMIN_PASSWORD=
 ```
 
-Depending on the deployment, configure the remaining application variables required by the application.
+Configure the remaining application variables required by the application.
 
-### Required secrets
+### Redis Configuration
+
+The application uses Predis as its Redis client. The production cache store is configured through:
+
+```env
+CACHE_STORE=redis
+REDIS_CLIENT=predis
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_CACHE_DB=1
+```
+
+The default Redis connection and cache connection use separate logical Redis databases:
+
+```text
+Default Redis connection:  DB 0
+Redis cache connection:    DB 1
+```
+
+The Redis service is accessible only through the internal Docker network and does not publish its port to the host.
+
+Redis is a cache store, not the primary data store. Application records remain in MySQL.
+
+The Redis service does not use a persistent Docker volume because cache data is disposable and can be regenerated by the application.
+
+### Required Secrets
 
 The following values must never be committed:
 
@@ -118,7 +160,13 @@ ADMIN_PASSWORD
 db
 ```
 
-because the Laravel containers communicate with MySQL through the Docker network.
+`REDIS_HOST` must be:
+
+```text
+redis
+```
+
+These are Docker Compose service names used for internal service discovery.
 
 ## Build Production Images
 
@@ -140,9 +188,8 @@ docker compose \
 ```
 
 The Nginx image copies the `public/` directory from the application image, so the Nginx image must be rebuilt whenever application assets or the Laravel `public/` directory change.
-Static API documentation is generated automatically during the application image build.
-The documentation base URL is supplied through the `DOCS_BASE_URL` build argument.
-Scribe remains a development dependency and is not included in the production runtime image.
+
+Static API documentation is generated automatically during the application image build. The documentation base URL is supplied through the `DOCS_BASE_URL` build argument. Scribe remains a development dependency and is not included in the production runtime image.
 
 ## Start the Production Stack
 
@@ -155,21 +202,24 @@ docker compose \
   up -d
 ```
 
-The startup flow is:
+The startup dependencies are:
 
 ```text
-db
- ↓
-migrate
- ↓
-app + worker
- ↓
-web
+MySQL ──healthy──> Migration service ──completed──┐
+                                                  ├──> Application ──healthy──> Nginx
+Redis ──healthy───────────────────────────────────┘
+
+MySQL ──healthy──> Migration service ──completed──┐
+Redis ──healthy───────────────────────────────────┴──> Queue Worker
 ```
 
-The migration service runs only after MySQL becomes healthy.
+More precisely:
 
-The application and queue worker start only after the migration service completes successfully.
+- The migration service starts after MySQL becomes healthy.
+- The application starts after migrations complete successfully and Redis becomes healthy.
+- The queue worker starts after migrations complete successfully and Redis becomes healthy.
+- Nginx starts after the application becomes healthy.
+- Redis and MySQL are independent services and can start in parallel.
 
 ## Verify Deployment
 
@@ -186,6 +236,7 @@ Expected state:
 
 ```text
 db       healthy
+redis    healthy
 app      healthy
 web      healthy
 worker   running
@@ -223,9 +274,63 @@ Verify that the application reports values consistent with production, including
 Environment: production
 Debug Mode: OFF
 Database: mysql
+Cache: redis
 Queue: database
 Logs: stderr
 ```
+
+## Redis Verification
+
+### Check Redis Container Health
+
+Run:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec redis redis-cli ping
+```
+
+Expected:
+
+```text
+PONG
+```
+
+### Verify Laravel Redis Cache Connection
+
+Run:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec app php artisan tinker --execute="Illuminate\\Support\\Facades\\Cache::store('redis')->put('redis_health_check', 'ok', 60); dump(Illuminate\\Support\\Facades\\Cache::store('redis')->get('redis_health_check'));"
+```
+
+Expected:
+
+```text
+"ok"
+```
+
+This verifies that Laravel can write to and retrieve data from the configured Redis cache store.
+
+## Database Verification
+
+Check that the migration table exists and migrations have completed:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec app php artisan migrate:status
+```
+
+The latest migrations should show as `Ran`.
+
+Do not run destructive migration commands such as `migrate:fresh` against a production database.
 
 ## Health Checks
 
@@ -247,9 +352,7 @@ Expected:
 HTTP/1.1 200 OK
 ```
 
-The Nginx container also has its own health check.
-
-Check it with:
+The Nginx, MySQL, Redis, and PHP-FPM containers also have health checks. Check their status with:
 
 ```bash
 docker compose \
@@ -258,24 +361,7 @@ docker compose \
   ps
 ```
 
-## Database Verification
-
-Check that the migration table exists and migrations have completed:
-
-```bash
-docker compose \
-  --env-file .env.production \
-  -f docker-compose.production.yml \
-  exec app php artisan migrate:status
-```
-
-The latest migrations should show as:
-
-```text
-Ran
-```
-
-Do not run destructive migration commands such as `migrate:fresh` against a production database.
+Redis health is determined by the Redis container health check, which runs `redis-cli ping` and expects `PONG`.
 
 ## Queue Worker
 
@@ -365,6 +451,15 @@ docker compose \
   logs web --tail=100
 ```
 
+View Redis logs:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  logs redis --tail=100
+```
+
 Follow logs in real time:
 
 ```bash
@@ -373,6 +468,27 @@ docker compose \
   -f docker-compose.production.yml \
   logs -f app
 ```
+
+## Cache Management
+
+The production application uses Redis as its default cache store:
+
+```env
+CACHE_STORE=redis
+```
+
+Category cache invalidation is handled by an Eloquent Observer.
+
+To clear the application cache manually:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec app php artisan cache:clear
+```
+
+This clears the configured default cache store. Cache data can be regenerated by the application when required. Clearing Redis cache data does not delete application records stored in MySQL.
 
 ## Error Handling
 
@@ -408,11 +524,11 @@ The production Nginx configuration includes:
 - Access logging to stdout
 - Error logging to stderr
 
-The database is not directly exposed through a published host port.
+The database and Redis services are not directly exposed through published host ports.
 
 ## Updating an Existing Production Deployment
 
-After pulling the latest code, rebuild the application image and the Nginx image.
+After pulling the latest code, rebuild the application image and the Nginx image:
 
 ```bash
 git pull
@@ -444,7 +560,7 @@ docker compose \
   up -d
 ```
 
-Verify:
+Verify service status:
 
 ```bash
 docker compose \
@@ -453,7 +569,7 @@ docker compose \
   ps
 ```
 
-Then verify migrations:
+Verify migrations:
 
 ```bash
 docker compose \
@@ -462,7 +578,16 @@ docker compose \
   ps -a migrate
 ```
 
-And verify application health:
+Verify Redis:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec redis redis-cli ping
+```
+
+Verify application health:
 
 ```bash
 curl -i http://localhost:8000/up
@@ -511,7 +636,7 @@ docker compose \
 
 ## Troubleshooting
 
-### App does not start
+### App Does Not Start
 
 Check:
 
@@ -531,7 +656,7 @@ docker compose \
   ps -a migrate
 ```
 
-### Migration service failed
+### Migration Service Failed
 
 View its logs:
 
@@ -550,7 +675,76 @@ Common causes include:
 - Database not becoming healthy
 - Application image containing invalid migrations
 
-### Database connection failure
+### Redis Connection Failure
+
+Check Redis container status:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  ps redis
+```
+
+Check Redis logs:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  logs redis --tail=100
+```
+
+Verify that the production environment contains:
+
+```env
+CACHE_STORE=redis
+REDIS_CLIENT=predis
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_CACHE_DB=1
+```
+
+Verify Redis responds:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec redis redis-cli ping
+```
+
+Expected:
+
+```text
+PONG
+```
+
+Verify that Laravel can write to and read from Redis:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  exec app php artisan tinker --execute="Illuminate\\Support\\Facades\\Cache::store('redis')->put('redis_health_check', 'ok', 60); dump(Illuminate\\Support\\Facades\\Cache::store('redis')->get('redis_health_check'));"
+```
+
+Expected:
+
+```text
+"ok"
+```
+
+If Redis configuration was changed, recreate the application and worker services to load the updated environment:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.production.yml \
+  up -d --force-recreate app worker
+```
+
+### Database Connection Failure
 
 Confirm:
 
@@ -569,13 +763,9 @@ docker compose \
   ps
 ```
 
-The MySQL service should be:
+The MySQL service should be `healthy`.
 
-```text
-healthy
-```
-
-### Queue jobs are not processed
+### Queue Jobs Are Not Processed
 
 Check:
 
@@ -595,7 +785,7 @@ docker compose \
   exec app php artisan queue:failed
 ```
 
-### Nginx is unhealthy
+### Nginx Is Unhealthy
 
 Check:
 
@@ -621,7 +811,7 @@ Then check:
 curl -i http://localhost:8000/up
 ```
 
-### Application changes are not visible
+### Application Changes Are Not Visible
 
 Because the Nginx image copies the Laravel `public/` directory from the application image, rebuild both images:
 
@@ -657,7 +847,9 @@ docker volume ls
 
 The database volume must be included in the deployment's backup strategy.
 
-Removing the volume destroys the persisted database data.
+Redis cache data is not persisted in a Docker volume. It can be regenerated by the application.
+
+Removing the MySQL volume destroys the persisted database data.
 
 Do not run:
 
@@ -669,18 +861,21 @@ against a production environment unless intentional data deletion is part of the
 
 ## Operational Notes
 
-This deployment is designed as a production-oriented containerized setup.
+This deployment is designed as a production-oriented single-host containerized setup.
 
 It includes:
 
 ```text
 Nginx
 PHP-FPM
-MySQL
-Queue worker
-Migration service
+MySQL 8.0
+Redis 7
+Predis Redis client
+Database queue worker
+Database migration service
 Health checks
-Persistent database storage
+Persistent MySQL storage
+Redis-backed application caching
 Production error handling
 Container logging
 ```

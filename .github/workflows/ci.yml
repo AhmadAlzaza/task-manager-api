@@ -103,7 +103,15 @@ jobs:
           BROADCAST_CONNECTION=log
           FILESYSTEM_DISK=local
           QUEUE_CONNECTION=database
-          CACHE_STORE=database
+
+          CACHE_STORE=redis
+
+          REDIS_CLIENT=predis
+          REDIS_HOST=redis
+          REDIS_PASSWORD=null
+          REDIS_PORT=6379
+          REDIS_DB=0
+          REDIS_CACHE_DB=1
 
           MAIL_MAILER=log
           MAIL_FROM_ADDRESS=hello@example.com
@@ -149,6 +157,15 @@ jobs:
           curl --fail --silent --show-error \
             http://localhost:8000/up
 
+          # Verify Redis container health
+          redis_ping="$(docker compose \
+            --env-file .env.production \
+            -f docker-compose.production.yml \
+            -p task-manager-ci \
+            exec -T redis redis-cli ping)"
+
+          test "$redis_ping" = "PONG"
+
           # API documentation
           curl --fail --silent --show-error \
             http://localhost:8000/docs/
@@ -181,11 +198,11 @@ jobs:
 
           token="$(printf '%s' "$login_response" | jq -er '.data.token')"
 
-          # Request categories twice to verify database cache retrieval
+          # Request categories twice to verify Redis cache retrieval
           for attempt in 1 2; do
             response_code="$(curl -s -o /tmp/categories.json -w '%{http_code}' \
-              -H "Authorization: Bearer ${token}" \
-              http://localhost:8000/api/v1/categories)"
+  -H "Authorization: Bearer ${token}" \
+  http://localhost:8000/api/v1/categories)"
 
             test "$response_code" = "200"
 
