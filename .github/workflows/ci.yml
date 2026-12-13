@@ -198,11 +198,11 @@ jobs:
 
           token="$(printf '%s' "$login_response" | jq -er '.data.token')"
 
-          # Request categories twice to verify Redis cache retrieval
+                    # Request categories twice to verify Redis cache retrieval
           for attempt in 1 2; do
             response_code="$(curl -s -o /tmp/categories.json -w '%{http_code}' \
-  -H "Authorization: Bearer ${token}" \
-  http://localhost:8000/api/v1/categories)"
+              -H "Authorization: Bearer ${token}" \
+              http://localhost:8000/api/v1/categories)"
 
             test "$response_code" = "200"
 
