@@ -192,6 +192,53 @@ class TaskTest extends TestCase
         $response->assertStatus(403);
     }
 
+    public function test_user_cannot_create_task_with_description_longer_than_5000_characters(): void
+    {
+        $user = User::factory()->create();
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/v1/tasks', [
+                'title' => 'Test Task',
+                'description' => str_repeat('a', 5001),
+            ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['description']);
+    }
+
+    public function test_user_cannot_update_task_with_description_longer_than_5000_characters(): void
+    {
+        $user = User::factory()->create();
+
+        $task = Task::factory()->create([
+            'user_id' => $user->id,
+        ]);
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->putJson("/api/v1/tasks/{$task->id}", [
+                'description' => str_repeat('a', 5001),
+            ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['description']);
+    }
+
+    public function test_user_can_create_task_with_5000_character_description(): void
+    {
+        $user = User::factory()->create();
+
+        $description = str_repeat('a', 5000);
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/v1/tasks', [
+                'title' => 'Test Task',
+                'description' => $description,
+            ]);
+
+        $response->assertStatus(201)
+            ->assertJsonPath('data.description', $description);
+    }
+
     public function test_user_can_create_task_with_categories()
     {
         $user = User::factory()->create();
